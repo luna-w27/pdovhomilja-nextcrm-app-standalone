@@ -1,0 +1,116 @@
+---
+title: Administration panel
+description: What each page under Administration does, from AI keys to currencies and invoice settings.
+---
+
+The administration panel lives at `/admin`. Only users with the `admin` role can open it; signed-out users go to the sign-in page and everyone else is redirected to the dashboard. `/admin` opens **LLM Keys** first.
+
+| Page | Path | Purpose |
+|---|---|---|
+| LLM Keys | `/admin/llm-keys` | System-wide AI and scraping keys |
+| Users | `/admin/users` | Invite, activate, change roles, delete. See [Users and roles](/docs/admins/users-and-roles). |
+| Services | `/admin/services` | Resend API key |
+| CRM Settings | `/admin/crm-settings` | Picklist values used across CRM modules |
+| Funnel Settings | `/admin/funnel-settings` | Timing of sales automations |
+| Calendar Settings | `/admin/calendar-settings` | Calendly webhook. See [Calendar](/docs/admins/integrations/calendar). |
+| Audit Log | `/admin/audit-log` | All CRM changes, with restore. See [Audit log](/docs/admins/audit-log). |
+| Currencies | `/admin/currencies` | Currencies and exchange rates |
+| Invoices | `/admin/invoices` | Company details, number series, tax rates |
+| Plugins | `/admin/plugins` | Install and configure plugins. See [Plugins](/docs/admins/plugins). |
+
+## LLM Keys
+
+Manage keys for OpenAI, Anthropic, Firecrawl and Groq. NextCRM looks for a key in this order:
+
+1. The environment variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `FIRECRAWL_API_KEY`, `GROQ_API_KEY`).
+2. The system-wide key saved on this page.
+3. The user's own key, saved in their profile under **LLMs** (`/profile?tab=llms`).
+
+Each card shows where the active key comes from (environment, system-wide or not configured) and its last four characters. Saved keys are encrypted with `EMAIL_ENCRYPTION_KEY`.
+
+An environment key wins over a saved one. Empty values and template placeholders (such as `sk-placeholder-…` from older compose files) do not count as an environment key, so the saved key is used.
+
+Some background jobs read `OPENAI_API_KEY` directly and never look at saved keys: record embeddings (semantic search, "Find similar") and document enrichment. Set the environment variable if you want those.
+
+## Services
+
+Shows the Resend API key from the environment and the one stored in the database, and lets you save a new database key. The environment variable takes priority. Both keys are shown only by their last four characters. The database key is stored encrypted with `EMAIL_ENCRYPTION_KEY`, like the LLM keys, so that variable must be set before you save one.
+
+## CRM Settings
+
+Edit the values offered in CRM forms. Each tab is one list: Industries, Contact Types, Lead Sources, Lead Statuses, Lead Types, Opportunity Types and Sales Stages. You can add, rename and delete values. The seed fills every list with defaults on first start.
+
+To delete a value that records use, choose another value for them in the delete dialog. All records with the old value, archived ones too, move to the new one in the same step. A value in use is never deleted without a replacement, and the last value of a list cannot be deleted.
+
+Sales stages have an extra **Automation trigger** field. The available kinds are Pre-sale, Qualified, Purchase order, Delivery and Care; the API and the MCP server call them `pre_sale`, `qualified`, `purchase_order`, `delivery` and `care`. Two of them drive background automations:
+
+- **Qualified**: entering this stage starts a five-touch follow-up cadence, and the daily kill rule watches deals in it.
+- **Care**: entering this stage schedules post-delivery check-ins.
+
+See [Background jobs](/docs/admins/background-jobs) for when these run.
+
+When you delete a sales stage, its deals can only move to a stage that drives the same automation: from Qualified to another Qualified stage, from Care to another Care stage, and between stages with any other trigger or none. Otherwise deals would reach Qualified without an approved quote, or lose their follow-ups. To move them anyway, change the trigger of one of the stages first. The move does not count as a stage change: it starts no follow-ups, and each deal keeps the date it entered its stage.
+
+## Funnel Settings
+
+Numbers that control the sales automations:
+
+| Group | Settings |
+|---|---|
+| Kill rule | Close a deal after N days of client silence |
+| Recycle | Recycle targets N days after their sequence ends |
+| Follow-up cadence | Touch 1 in business days after the quote; touches 2 to 5 as day offsets |
+| Care & renewals | Check-in delay, referral ask delay, quarterly interval, number of quarterly check-ins, how many days ahead to surface renewals |
+
+The follow-up cadence and the care check-ins are scheduled with the values in force when a deal enters the stage. Later changes affect only deals that enter the stage afterwards.
+
+## Currencies
+
+- **Currencies:** add a currency (code, name, symbol), enable or disable it, and pick the default.
+- **Exchange rates:** edit rates by hand, or switch on **ECB auto-update**. When it is on, a background job fetches the European Central Bank's daily reference rates on weekdays.
+
+## Invoices
+
+Three tabs:
+
+- **Settings:** your company details printed on invoices (name, address, registration and tax IDs, contact data), base currency, default due days, default series, default tax rate, bank details and footer text. **Payment reminders** holds the days after the due date on which customers get a reminder by email, for example `3, 7, 14` (up to 10). It is empty at first, which means no reminders. See [below](#payment-reminders).
+- **Series:** how invoices are numbered. See [Invoice series](#invoice-series).
+- **Tax rates:** rates offered on invoice lines.
+
+Invoice PDFs are stored in object storage. Regenerating a PDF adds a new file and keeps the earlier one; the invoice's activity lists both keys. Sending an invoice by email uses Resend with `EMAIL_FROM` as sender.
+
+### Invoice series
+
+The template of a series makes the invoice number:
+
+| In the template | In the number |
+|---|---|
+| `{YYYY}` | Year, four digits |
+| `{MM}` | Month, two digits |
+| `{####}` | Running number, with zeros up to as many digits as there are `#` |
+
+`INV-{YYYY}-{MM}-{####}` gives `INV-2026-12-0001`. The template must contain the running number.
+
+The reset policy says when the running number starts again at 1:
+
+- **Yearly:** with the first invoice of a year. The template must contain `{YYYY}`.
+- **Monthly:** with the first invoice of a month. The template must contain `{YYYY}` and `{MM}`.
+- **Never:** it always goes on.
+
+The moment of issue decides the year and month, in UTC. In Prague, an invoice issued on 1 January at 00:30 still belongs to December. The number of an issued invoice never changes, also when you edit the series later.
+
+A number that any invoice already has, from this or another series, is skipped. When you change the template or the reset policy of a series, the next invoice gets the number after the highest one invoices already have with the new template in the current period, so numbers stay in date order: change a yearly series to monthly and back, and it goes on right after its last yearly number. Two series with the same template share one run of numbers.
+
+Two invoices issued at the same moment both get a number: NextCRM tries the one that had to wait up to five times.
+
+A series with numbered invoices, cancelled ones included, cannot be deleted. Turn off **Active** instead, and it is no longer offered for new invoices. A series that has given no number can be deleted.
+
+A series saved before these checks may break them. It still works: without a running number in the template, NextCRM adds one at the end, and a series whose numbers would repeat after a reset goes on counting instead. You can rename it, switch it off or make it the default; the checks apply once you change its template or reset policy.
+
+### Payment reminders
+
+A [daily job](/docs/admins/background-jobs) emails the customers of overdue invoices on the days you set. The sender is `EMAIL_FROM`; replies go to the company email, if you set one. Users see what is sent and when in [Payment reminders](/docs/users/invoices#payment-reminders).
+
+- A reminder that could not go out on its day, because the job did not run or Resend refused the email, is tried again for six more days and then dropped. After several missed ones, the customer gets only the latest.
+- For the same reason, switching reminders on does not email customers whose invoice is long overdue. With `3, 7, 14`, invoices up to 20 days late can get a reminder on the first run.
+- If no answer arrives from Resend, the reminder counts as not sent. In rare cases the customer then gets it again the next day.

@@ -1,0 +1,110 @@
+const refresh = jest.fn();
+// No jsdom here: the buttons are called as functions, so useState only has to hold its first value.
+jest.mock("react", () => ({ ...jest.requireActual("react"), useState: (initial: unknown) => [initial, jest.fn()] }));
+jest.mock("next/navigation", () => ({ useRouter: () => ({ refresh }), notFound: jest.fn() }));
+jest.mock("next-intl", () => ({ useTranslations: () => (key: string) => key }));
+jest.mock("next-intl/server", () => ({ getLocale: async () => "en", getTranslations: async () => (key: string) => key }));
+jest.mock("sonner", () => ({ toast: { success: jest.fn(), error: jest.fn() } }));
+jest.mock("@/app/[locale]/(routes)/invoices/data/get-invoices", () => ({ getInvoiceById: jest.fn(), areRemindersOn: jest.fn(async () => false) }));
+jest.mock("@/app/[locale]/(routes)/invoices/[invoiceId]/components/payment-list", () => ({ PaymentList: () => null }));
+jest.mock("@/app/[locale]/(routes)/invoices/[invoiceId]/components/activity-log", () => ({ ActivityLog: () => null }));
+jest.mock("@/app/[locale]/(routes)/invoices/[invoiceId]/components/send-email-dialog", () => ({ SendEmailDialog: () => null }));
+jest.mock("@/app/[locale]/(routes)/invoices/[invoiceId]/components/add-payment-dialog", () => ({ AddPaymentDialog: () => null }));
+jest.mock("@/actions/invoices/issue-invoice", () => ({ issueInvoice: jest.fn() }));
+jest.mock("@/actions/invoices/cancel-invoice", () => ({ cancelInvoice: jest.fn() }));
+jest.mock("@/actions/invoices/duplicate-invoice", () => ({ duplicateInvoice: jest.fn() }));
+jest.mock("@/actions/invoices/set-reminders-paused", () => ({ setRemindersPaused: jest.fn() }));
+jest.mock("@/actions/invoices/regenerate-pdf", () => ({ regenerateInvoicePdf: jest.fn() }));
+
+import React, { type ReactElement, type ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { toast } from "sonner";
+import { cancelInvoice } from "@/actions/invoices/cancel-invoice";
+import { issueInvoice } from "@/actions/invoices/issue-invoice";
+import { InvoiceActions } from "@/app/[locale]/(routes)/invoices/[invoiceId]/components/invoice-actions";
+import { SendEmailDialog } from "@/app/[locale]/(routes)/invoices/[invoiceId]/components/send-email-dialog";
+import InvoiceDetailPage from "@/app/[locale]/(routes)/invoices/[invoiceId]/page";
+import { setRemindersPaused } from "@/actions/invoices/set-reminders-paused";
+import { areRemindersOn, getInvoiceById } from "@/app/[locale]/(routes)/invoices/data/get-invoices";
+import { Button } from "@/components/ui/button";
+
+(global as { React?: typeof React }).React = React;
+
+const pageOf = async (data: object) => {
+  jest.mocked(getInvoiceById).mockResolvedValue({
+    id: "i1", number: "2026-1", type: "INVOICE", status: "ISSUED", currency: "EUR", pdfLanguage: null,
+    billingSnapshot: { name: "Customer", street: "Long Street 5", city: "Sampletown", zip: "674 01" },
+    account: { name: "Customer" }, lineItems: [], payments: [], activity: [],
+    issueDate: null, dueDate: null, taxableSupplyDate: null,
+    subtotal: 0, discountTotal: 0, vatTotal: 0, grandTotal: 0, paidTotal: 0, balanceDue: 0,
+    reminderCount: 0, lastReminderAt: null, remindersPaused: false,
+    ...data,
+  } as never);
+  return renderToStaticMarkup(await InvoiceDetailPage({ params: Promise.resolve({ invoiceId: "i1" }) }));
+};
+
+it("shows the postal code saved at issue", async () => {
+  expect(await pageOf({})).toContain("Long Street 5, Sampletown 674 01");
+});
+
+it.each<[string, boolean, object, string[]]>([
+  ["nothing while they are off", false, {}, []],
+  ["nothing on a credit note", true, { type: "CREDIT_NOTE" }, []],
+  ["that none was sent yet", true, {}, ["title", "none", "pause"]],
+  ["how many were sent, also once they are off", false, { reminderCount: 2, lastReminderAt: new Date("2024-03-04") }, ["title", "sent", "pause"]],
+  ["that they are paused", false, { remindersPaused: true }, ["title", "none", "paused", "resume"]],
+  ["no button on a paid invoice", true, { status: "PAID" }, ["title", "none"]],
+])("payment reminders: shows %s", async (_, on, data, keys) => {
+  jest.mocked(areRemindersOn).mockResolvedValue(on);
+  const html = await pageOf(data);
+  expect(Array.from(html.matchAll(/reminders\.(\w+)/g), (m) => m[1]).sort()).toEqual([...keys].sort());
+});
+
+it.each([false, true])("switches the reminders of the invoice (paused: %s)", async (remindersPaused) => {
+  const actions = InvoiceActions({ invoiceId: "i1", status: "OVERDUE", balanceDue: "1", currency: "EUR", remindersPaused });
+  buttons(actions).find((b) => renderToStaticMarkup(b).includes("reminders."))!.props.onClick();
+  expect(setRemindersPaused).toHaveBeenLastCalledWith("i1", !remindersPaused);
+});
+
+// Invoice dates are calendar days kept as UTC times; the list, the PDF and the overdue job read the UTC day.
+it("shows the issue and due dates as the stored UTC day, like the list and the PDF", async () => {
+  jest.mocked(getInvoiceById).mockResolvedValue({
+    id: "i1", number: "2026-1", type: "INVOICE", status: "ISSUED", currency: "EUR", pdfLanguage: null,
+    billingSnapshot: { name: "Customer" }, account: { name: "Customer" }, lineItems: [], payments: [], activity: [],
+    issueDate: new Date("2026-03-01T23:30:00.000Z"), dueDate: new Date("2026-03-15T23:30:00.000Z"), taxableSupplyDate: null,
+    subtotal: 0, discountTotal: 0, vatTotal: 0, grandTotal: 0, paidTotal: 0, balanceDue: 0,
+  } as never);
+  const html = renderToStaticMarkup(await InvoiceDetailPage({ params: Promise.resolve({ invoiceId: "i1" }) }));
+  expect(html).toContain("<span>2026-03-01</span>");
+  expect(html).toContain("<span>2026-03-15</span>");
+});
+
+type Props = { variant?: string; onClick: () => unknown; children?: ReactNode };
+function buttons(node: ReactNode): ReactElement<Props>[] {
+  if (Array.isArray(node)) return node.flatMap(buttons);
+  if (!node || typeof node !== "object" || !("props" in node)) return [];
+  const el = node as ReactElement<Props>;
+  return el.type === Button ? [el] : buttons(el.props.children);
+}
+
+it.each([
+  ["issue", "default", issueInvoice],
+  ["cancel", "destructive", cancelInvoice],
+])("says so and reloads when the invoice to %s is no longer a draft", async (_, variant, action) => {
+  jest.clearAllMocks();
+  jest.mocked(action as jest.Mock).mockResolvedValueOnce({ error: "NOT_DRAFT" });
+  (globalThis as { confirm?: unknown }).confirm = () => true;
+  const actions = InvoiceActions({ invoiceId: "i1", status: "DRAFT", balanceDue: "0", currency: "EUR" });
+  buttons(actions).find((b) => b.props.variant === variant)!.props.onClick();
+  await new Promise((resolve) => setTimeout(resolve));
+
+  expect(toast.error).toHaveBeenCalledWith("notDraft");
+  expect(toast.success).not.toHaveBeenCalled();
+  expect(refresh).toHaveBeenCalled();
+});
+
+it.each([["ISSUED", true], ["SENT", true], ["OVERDUE", true], ["PAID", false]])("offers Send by Email on %s: %s", (status, offered) => {
+  const actions = InvoiceActions({ invoiceId: "i1", status, balanceDue: "0", currency: "EUR" });
+  const types = [actions.props.children].flat(2).map((child: ReactElement | false) => child && child.type);
+  expect(types.includes(SendEmailDialog)).toBe(offered);
+});
